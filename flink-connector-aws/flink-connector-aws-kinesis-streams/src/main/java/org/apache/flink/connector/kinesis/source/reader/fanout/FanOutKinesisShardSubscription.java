@@ -19,6 +19,7 @@
 package org.apache.flink.connector.kinesis.source.reader.fanout;
 
 import org.apache.flink.annotation.Internal;
+import org.apache.flink.annotation.VisibleForTesting;
 import org.apache.flink.connector.kinesis.source.exception.KinesisStreamsSourceException;
 import org.apache.flink.connector.kinesis.source.proxy.AsyncStreamProxy;
 import org.apache.flink.connector.kinesis.source.split.StartingPosition;
@@ -29,6 +30,9 @@ import org.reactivestreams.Subscriber;
 import org.reactivestreams.Subscription;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import software.amazon.awssdk.core.retry.RetryPolicyContext;
+import software.amazon.awssdk.core.retry.backoff.BackoffStrategy;
+import software.amazon.awssdk.core.retry.backoff.FullJitterBackoffStrategy;
 import software.amazon.awssdk.services.kinesis.model.InternalFailureException;
 import software.amazon.awssdk.services.kinesis.model.KinesisException;
 import software.amazon.awssdk.services.kinesis.model.LimitExceededException;
@@ -59,21 +63,34 @@ import java.util.concurrent.atomic.AtomicReference;
 @Internal
 public class FanOutKinesisShardSubscription {
     private static final Logger LOG = LoggerFactory.getLogger(FanOutKinesisShardSubscription.class);
+    // ResourceNotFoundException is handled separately in nextEvent() (always fatal).
     private static final List<Class<? extends Throwable>> RECOVERABLE_EXCEPTIONS =
             Arrays.asList(
                     InternalFailureException.class,
-                    ResourceNotFoundException.class,
                     KinesisException.class,
                     ResourceInUseException.class,
                     ReadTimeoutException.class,
                     TimeoutException.class,
                     IOException.class,
                     LimitExceededException.class);
+    private static final int DEFAULT_MAX_RECOVERABLE_ATTEMPTS = 100;
+    private static final Duration DEFAULT_RECOVERABLE_BASE_BACKOFF = Duration.ofMillis(500);
+    private static final Duration DEFAULT_RECOVERABLE_MAX_BACKOFF = Duration.ofSeconds(30);
+
     private final ScheduledExecutorService timeoutScheduler;
     private final AsyncStreamProxy kinesis;
     private final String consumerArn;
     private final String shardId;
     private final Duration subscriptionTimeout;
+
+    /** Max consecutive recoverable exceptions before giving up instead of retrying forever. */
+    private final int maxRecoverableAttempts;
+
+    private final BackoffStrategy recoverableBackoff;
+
+    // Guarded by lockObject. Reset to 0 on a successful onSubscribe; incremented on each
+    // recoverable exception handled by nextEvent().
+    private int consecutiveRecoverableExceptions = 0;
 
     /**
      * Number of events to keep in flight per subscriber. Pipelining the fetch overlaps the server's
@@ -100,12 +117,41 @@ public class FanOutKinesisShardSubscription {
             StartingPosition startingPosition,
             Duration subscriptionTimeout,
             ScheduledExecutorService timeoutScheduler) {
+        this(
+                kinesis,
+                consumerArn,
+                shardId,
+                startingPosition,
+                subscriptionTimeout,
+                timeoutScheduler,
+                DEFAULT_MAX_RECOVERABLE_ATTEMPTS,
+                DEFAULT_RECOVERABLE_BASE_BACKOFF,
+                DEFAULT_RECOVERABLE_MAX_BACKOFF);
+    }
+
+    @VisibleForTesting
+    FanOutKinesisShardSubscription(
+            AsyncStreamProxy kinesis,
+            String consumerArn,
+            String shardId,
+            StartingPosition startingPosition,
+            Duration subscriptionTimeout,
+            ScheduledExecutorService timeoutScheduler,
+            int maxRecoverableAttempts,
+            Duration recoverableExceptionBaseBackoff,
+            Duration recoverableExceptionMaxBackoff) {
         this.kinesis = kinesis;
         this.consumerArn = consumerArn;
         this.shardId = shardId;
         this.startingPosition = startingPosition;
         this.subscriptionTimeout = subscriptionTimeout;
         this.timeoutScheduler = timeoutScheduler;
+        this.maxRecoverableAttempts = maxRecoverableAttempts;
+        this.recoverableBackoff =
+                FullJitterBackoffStrategy.builder()
+                        .baseDelay(recoverableExceptionBaseBackoff)
+                        .maxBackoffTime(recoverableExceptionMaxBackoff)
+                        .build();
     }
 
     /** Method to allow eager activation of the subscription. */
@@ -247,10 +293,23 @@ public class FanOutKinesisShardSubscription {
     public SubscribeToShardEvent nextEvent() {
         Throwable throwable = subscriptionException.getAndSet(null);
         if (throwable != null) {
-            // We don't want to wrap ResourceNotFoundExceptions because it is handled via a
-            // try-catch loop
-            if (throwable instanceof ResourceNotFoundException) {
-                throw (ResourceNotFoundException) throwable;
+            // Search the whole cause chain, not just the top-level type — the SDK often
+            // delivers this wrapped (e.g. in CompletionException).
+            Optional<ResourceNotFoundException> resourceNotFound =
+                    ExceptionUtils.findThrowable(throwable, ResourceNotFoundException.class);
+            if (resourceNotFound.isPresent()) {
+                ResourceNotFoundException rnfe = resourceNotFound.get();
+                if (isConsumerNotFound(rnfe)) {
+                    // Consumer gone, not the shard: fatal. Wrap it so
+                    // KinesisShardSplitReaderBase's own ResourceNotFoundException handling
+                    // (which means "the shard is gone" — a normal resharding event) doesn't
+                    // swallow this as "mark split complete", silently abandoning the shard.
+                    throw new KinesisStreamsSourceException(
+                            "EFO consumer not found while subscribing to shard " + shardId + ".",
+                            rnfe);
+                }
+                // Shard itself is gone (e.g. resharding) — expected, let the caller handle it.
+                throw rnfe;
             }
             Optional<? extends Throwable> recoverableException =
                     RECOVERABLE_EXCEPTIONS.stream()
@@ -259,11 +318,45 @@ public class FanOutKinesisShardSubscription {
                             .map(Optional::get)
                             .findFirst();
             if (recoverableException.isPresent()) {
+                int attempt;
+                synchronized (lockObject) {
+                    attempt = ++consecutiveRecoverableExceptions;
+                }
+                if (attempt > maxRecoverableAttempts) {
+                    LOG.error(
+                            "Exceeded {} consecutive recoverable exceptions while subscribing to "
+                                    + "shard {}; treating as unrecoverable so the task can fail "
+                                    + "and be retried from a clean state instead of retrying "
+                                    + "forever with no progress.",
+                            maxRecoverableAttempts,
+                            shardId,
+                            recoverableException.get());
+                    throw new KinesisStreamsSourceException(
+                            "Exceeded "
+                                    + maxRecoverableAttempts
+                                    + " consecutive recoverable exceptions while subscribing to "
+                                    + "shard "
+                                    + shardId
+                                    + ".",
+                            recoverableException.get());
+                }
+                long backoffMillis =
+                        recoverableBackoff
+                                .computeDelayBeforeNextRetry(
+                                        RetryPolicyContext.builder()
+                                                .retriesAttempted(attempt - 1)
+                                                .build())
+                                .toMillis();
                 LOG.warn(
-                        "Recoverable exception encountered for shard {} while subscribing to shard. Ignoring: {}",
+                        "Recoverable exception encountered for shard {} while subscribing to "
+                                + "shard (attempt {}/{}); retrying in {}ms. Ignoring: {}",
                         shardId,
+                        attempt,
+                        maxRecoverableAttempts,
+                        backoffMillis,
                         recoverableException.get());
-                activateSubscription();
+                timeoutScheduler.schedule(
+                        this::activateSubscription, backoffMillis, TimeUnit.MILLISECONDS);
                 return null;
             }
             LOG.error("Subscription encountered unrecoverable exception. {}", shardId, throwable);
@@ -272,6 +365,13 @@ public class FanOutKinesisShardSubscription {
         }
 
         return pollAndRequestNext();
+    }
+
+    // AWS doesn't expose a resource-type field on ResourceNotFoundException, so this is the
+    // only available signal distinguishing "no such consumer" from "no such shard".
+    private static boolean isConsumerNotFound(ResourceNotFoundException e) {
+        String message = e.getMessage();
+        return message != null && message.contains("Consumer");
     }
 
     private SubscribeToShardEvent pollAndRequestNext() {
@@ -320,6 +420,7 @@ public class FanOutKinesisShardSubscription {
                 }
                 cancelTimeoutFuture();
                 this.subscription = subscription;
+                consecutiveRecoverableExceptions = 0;
 
                 int priming = PREFETCH - eventQueue.size();
                 if (priming > 0) {
