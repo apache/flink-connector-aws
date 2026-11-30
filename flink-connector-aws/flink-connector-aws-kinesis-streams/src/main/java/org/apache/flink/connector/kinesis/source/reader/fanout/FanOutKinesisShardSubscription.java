@@ -19,6 +19,7 @@
 package org.apache.flink.connector.kinesis.source.reader.fanout;
 
 import org.apache.flink.annotation.Internal;
+import org.apache.flink.annotation.VisibleForTesting;
 import org.apache.flink.connector.kinesis.source.exception.KinesisStreamsSourceException;
 import org.apache.flink.connector.kinesis.source.proxy.AsyncStreamProxy;
 import org.apache.flink.connector.kinesis.source.split.StartingPosition;
@@ -29,6 +30,9 @@ import org.reactivestreams.Subscriber;
 import org.reactivestreams.Subscription;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import software.amazon.awssdk.core.retry.RetryPolicyContext;
+import software.amazon.awssdk.core.retry.backoff.BackoffStrategy;
+import software.amazon.awssdk.core.retry.backoff.FullJitterBackoffStrategy;
 import software.amazon.awssdk.services.kinesis.model.InternalFailureException;
 import software.amazon.awssdk.services.kinesis.model.KinesisException;
 import software.amazon.awssdk.services.kinesis.model.LimitExceededException;
@@ -47,7 +51,6 @@ import java.util.concurrent.BlockingQueue;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
-import java.util.concurrent.ThreadLocalRandom;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicReference;
@@ -70,6 +73,10 @@ public class FanOutKinesisShardSubscription {
                     TimeoutException.class,
                     IOException.class,
                     LimitExceededException.class);
+    private static final int DEFAULT_MAX_RECOVERABLE_ATTEMPTS = 100;
+    private static final Duration DEFAULT_RECOVERABLE_BASE_BACKOFF = Duration.ofMillis(500);
+    private static final Duration DEFAULT_RECOVERABLE_MAX_BACKOFF = Duration.ofSeconds(30);
+
     private final ScheduledExecutorService timeoutScheduler;
     private final AsyncStreamProxy kinesis;
     private final String consumerArn;
@@ -79,8 +86,7 @@ public class FanOutKinesisShardSubscription {
     /** Max consecutive recoverable exceptions before giving up instead of retrying forever. */
     private final int maxRecoverableAttempts;
 
-    private final Duration recoverableExceptionBaseBackoff;
-    private final Duration recoverableExceptionMaxBackoff;
+    private final BackoffStrategy recoverableBackoff;
 
     // Guarded by lockObject. Reset to 0 on a successful onSubscribe; incremented on each
     // recoverable exception handled by nextEvent().
@@ -110,6 +116,26 @@ public class FanOutKinesisShardSubscription {
             String shardId,
             StartingPosition startingPosition,
             Duration subscriptionTimeout,
+            ScheduledExecutorService timeoutScheduler) {
+        this(
+                kinesis,
+                consumerArn,
+                shardId,
+                startingPosition,
+                subscriptionTimeout,
+                timeoutScheduler,
+                DEFAULT_MAX_RECOVERABLE_ATTEMPTS,
+                DEFAULT_RECOVERABLE_BASE_BACKOFF,
+                DEFAULT_RECOVERABLE_MAX_BACKOFF);
+    }
+
+    @VisibleForTesting
+    FanOutKinesisShardSubscription(
+            AsyncStreamProxy kinesis,
+            String consumerArn,
+            String shardId,
+            StartingPosition startingPosition,
+            Duration subscriptionTimeout,
             ScheduledExecutorService timeoutScheduler,
             int maxRecoverableAttempts,
             Duration recoverableExceptionBaseBackoff,
@@ -121,8 +147,11 @@ public class FanOutKinesisShardSubscription {
         this.subscriptionTimeout = subscriptionTimeout;
         this.timeoutScheduler = timeoutScheduler;
         this.maxRecoverableAttempts = maxRecoverableAttempts;
-        this.recoverableExceptionBaseBackoff = recoverableExceptionBaseBackoff;
-        this.recoverableExceptionMaxBackoff = recoverableExceptionMaxBackoff;
+        this.recoverableBackoff =
+                FullJitterBackoffStrategy.builder()
+                        .baseDelay(recoverableExceptionBaseBackoff)
+                        .maxBackoffTime(recoverableExceptionMaxBackoff)
+                        .build();
     }
 
     /** Method to allow eager activation of the subscription. */
@@ -311,7 +340,13 @@ public class FanOutKinesisShardSubscription {
                                     + ".",
                             recoverableException.get());
                 }
-                long backoffMillis = computeRecoverableBackoffMillis(attempt);
+                long backoffMillis =
+                        recoverableBackoff
+                                .computeDelayBeforeNextRetry(
+                                        RetryPolicyContext.builder()
+                                                .retriesAttempted(attempt - 1)
+                                                .build())
+                                .toMillis();
                 LOG.warn(
                         "Recoverable exception encountered for shard {} while subscribing to "
                                 + "shard (attempt {}/{}); retrying in {}ms. Ignoring: {}",
@@ -337,14 +372,6 @@ public class FanOutKinesisShardSubscription {
     private static boolean isConsumerNotFound(ResourceNotFoundException e) {
         String message = e.getMessage();
         return message != null && message.contains("Consumer");
-    }
-
-    /** Full-jitter exponential backoff: random duration between 0 and min(base*2^(n-1), max). */
-    private long computeRecoverableBackoffMillis(int attempt) {
-        long exponential =
-                recoverableExceptionBaseBackoff.toMillis() * (1L << Math.min(attempt - 1, 20));
-        long capped = Math.min(exponential, recoverableExceptionMaxBackoff.toMillis());
-        return ThreadLocalRandom.current().nextLong(capped + 1);
     }
 
     private SubscribeToShardEvent pollAndRequestNext() {

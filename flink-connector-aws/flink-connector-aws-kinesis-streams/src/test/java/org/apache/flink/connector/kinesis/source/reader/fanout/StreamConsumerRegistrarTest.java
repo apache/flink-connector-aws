@@ -19,6 +19,7 @@
 package org.apache.flink.connector.kinesis.source.reader.fanout;
 
 import org.apache.flink.configuration.Configuration;
+import org.apache.flink.connector.kinesis.source.exception.KinesisStreamsSourceException;
 import org.apache.flink.connector.kinesis.source.proxy.ListShardsStartingPosition;
 import org.apache.flink.connector.kinesis.source.proxy.StreamProxy;
 import org.apache.flink.connector.kinesis.source.split.StartingPosition;
@@ -384,5 +385,36 @@ class StreamConsumerRegistrarTest {
                         10);
 
         assertThat(arn).isEqualTo(STREAM_ARN + "/consumer/" + CONSUMER_NAME);
+    }
+
+    @Test
+    void testEnsureActiveConsumerFinalAttemptDoesNotRegisterWithoutVerifying() {
+        assertThatExceptionOfType(KinesisStreamsSourceException.class)
+                .isThrownBy(
+                        () ->
+                                StreamConsumerRegistrar.ensureActiveConsumer(
+                                        testKinesisStreamProxy,
+                                        STREAM_ARN,
+                                        CONSUMER_NAME,
+                                        Duration.ofMillis(1),
+                                        Duration.ofMillis(5),
+                                        1))
+                .withMessageContaining("did not become ACTIVE after 1 attempts");
+
+        assertThat(testKinesisStreamProxy.getRegisteredConsumers(STREAM_ARN)).isEmpty();
+    }
+
+    @Test
+    void testEnsureActiveConsumerRegistersWhenAnotherAttemptRemains() {
+        String arn =
+                StreamConsumerRegistrar.ensureActiveConsumer(
+                        testKinesisStreamProxy,
+                        STREAM_ARN,
+                        CONSUMER_NAME,
+                        Duration.ofMillis(1),
+                        Duration.ofMillis(5),
+                        2);
+
+        assertThat(arn).contains("/consumer/" + CONSUMER_NAME);
     }
 }

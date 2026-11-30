@@ -27,6 +27,9 @@ import org.apache.commons.lang3.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import software.amazon.awssdk.arns.Arn;
+import software.amazon.awssdk.core.retry.RetryPolicyContext;
+import software.amazon.awssdk.core.retry.backoff.BackoffStrategy;
+import software.amazon.awssdk.core.retry.backoff.FullJitterBackoffStrategy;
 import software.amazon.awssdk.services.kinesis.model.ConsumerStatus;
 import software.amazon.awssdk.services.kinesis.model.DescribeStreamConsumerResponse;
 import software.amazon.awssdk.services.kinesis.model.ResourceInUseException;
@@ -34,7 +37,6 @@ import software.amazon.awssdk.services.kinesis.model.ResourceNotFoundException;
 
 import java.time.Duration;
 import java.time.Instant;
-import java.util.concurrent.ThreadLocalRandom;
 
 import static org.apache.flink.connector.kinesis.source.config.KinesisSourceConfigOptions.ConsumerLifecycle.JOB_MANAGED;
 import static org.apache.flink.connector.kinesis.source.config.KinesisSourceConfigOptions.EFO_CONSUMER_LIFECYCLE;
@@ -159,6 +161,11 @@ public class StreamConsumerRegistrar {
             Duration baseDelay,
             Duration maxDelay,
             int maxAttempts) {
+        BackoffStrategy backoff =
+                FullJitterBackoffStrategy.builder()
+                        .baseDelay(baseDelay)
+                        .maxBackoffTime(maxDelay)
+                        .build();
         for (int attempt = 1; ; attempt++) {
             ConsumerStatus status;
             String consumerArn;
@@ -174,6 +181,19 @@ public class StreamConsumerRegistrar {
 
             if (status == ConsumerStatus.ACTIVE) {
                 return consumerArn;
+            }
+
+            // Checked before registering so every register is followed by a verifying describe.
+            if (attempt >= maxAttempts) {
+                throw new KinesisStreamsSourceException(
+                        "EFO consumer '"
+                                + consumerName
+                                + "' on stream "
+                                + streamArn
+                                + " did not become ACTIVE after "
+                                + maxAttempts
+                                + " attempts.",
+                        null);
             }
 
             if (status == null) {
@@ -195,30 +215,16 @@ public class StreamConsumerRegistrar {
                         status);
             }
 
-            if (attempt >= maxAttempts) {
-                throw new KinesisStreamsSourceException(
-                        "EFO consumer '"
-                                + consumerName
-                                + "' on stream "
-                                + streamArn
-                                + " did not become ACTIVE after "
-                                + maxAttempts
-                                + " attempts.",
-                        null);
-            }
-
-            sleepUninterruptibly(computeBackoffMillis(baseDelay, maxDelay, attempt));
+            sleepInterruptibly(
+                    backoff.computeDelayBeforeNextRetry(
+                                    RetryPolicyContext.builder()
+                                            .retriesAttempted(attempt - 1)
+                                            .build())
+                            .toMillis());
         }
     }
 
-    /** Full-jitter exponential backoff: random duration between 0 and min(base*2^(n-1), max). */
-    private static long computeBackoffMillis(Duration baseDelay, Duration maxDelay, int attempt) {
-        long exponential = baseDelay.toMillis() * (1L << Math.min(attempt - 1, 20));
-        long capped = Math.min(exponential, maxDelay.toMillis());
-        return ThreadLocalRandom.current().nextLong(capped + 1);
-    }
-
-    private static void sleepUninterruptibly(long millis) {
+    private static void sleepInterruptibly(long millis) {
         try {
             Thread.sleep(millis);
         } catch (InterruptedException e) {
