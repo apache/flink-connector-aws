@@ -436,6 +436,12 @@ under the License.
                 <groupId>org.apache.rat</groupId>
                 <artifactId>apache-rat-plugin</artifactId>
                 <inherited>false</inherited>
+                <configuration>
+                    <excludes combine.children="append">
+                        <!-- The licenses that are re-bundled -->
+                        <exclude>**/licenses/LICENSE*</exclude>
+                    </excludes>
+                </configuration>
             </plugin>
 
             <plugin>
