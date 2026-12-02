@@ -189,3 +189,13 @@ provides utilities for the java.lang API, which can be obtained at:
     * Apache License 2.0
   * HOMEPAGE:
     * https://commons.apache.org/proper/commons-lang/
+
+This product contains a modified portion of 'Eclipse Vert.x', a toolkit for building
+reactive applications on the JVM, Copyright (c) 2011-2023 Contributors to the Eclipse
+Foundation. It is used in the request-target parsing of HttpConversionUtil and can be
+obtained at:
+
+  * LICENSE:
+    * Apache License 2.0
+  * HOMEPAGE:
+    * https://github.com/eclipse-vertx/vert.x
