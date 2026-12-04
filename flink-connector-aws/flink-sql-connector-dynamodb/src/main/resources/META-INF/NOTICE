@@ -58,6 +58,10 @@ This project bundles the following dependencies under the MIT-0 license (https:/
 
 - org.reactivestreams:reactive-streams:1.0.4
 
+org.apache.httpcomponents:httpclient bundles a file called "mozilla/public-suffix-list.txt", a copy of the
+Public Suffix List (https://publicsuffix.org/). It is subject to the terms of the Mozilla Public License, v. 2.0:
+https://mozilla.org/MPL/2.0/
+
                             The Netty Project
                             =================
 
@@ -191,3 +195,13 @@ provides utilities for the java.lang API, which can be obtained at:
     * Apache License 2.0
   * HOMEPAGE:
     * https://commons.apache.org/proper/commons-lang/
+
+This product contains a modified portion of 'Eclipse Vert.x', a toolkit for building
+reactive applications on the JVM, Copyright (c) 2011-2023 Contributors to the Eclipse
+Foundation. It is used in the request-target parsing of HttpConversionUtil and can be
+obtained at:
+
+  * LICENSE:
+    * Apache License 2.0
+  * HOMEPAGE:
+    * https://github.com/eclipse-vertx/vert.x
