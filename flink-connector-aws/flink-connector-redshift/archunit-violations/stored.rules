@@ -1,0 +1,4 @@
+#
+#Wed Nov 18 07:40:56 UTC 2026
+ITCASE\ tests\ should\ use\ a\ MiniCluster\ resource\ or\ extension=a1b599f8-1ef0-411a-b4b1-2b6a604ee9ad
+Tests\ inheriting\ from\ AbstractTestBase\ should\ have\ name\ ending\ with\ ITCase=fd481a26-ed3f-4c42-bef0-d895243c6485
