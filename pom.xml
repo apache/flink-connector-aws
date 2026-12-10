@@ -440,6 +440,8 @@ under the License.
                     <excludes combine.children="append">
                         <!-- the licenses that are re-bundled -->
                         <exclude>**/licenses/LICENSE*</exclude>
+                        <!-- the AWS SDK reads every line as a class name -->
+                        <exclude>**/execution.interceptors</exclude>
                     </excludes>
                 </configuration>
             </plugin>
