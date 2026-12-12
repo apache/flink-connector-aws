@@ -42,6 +42,7 @@ import static org.apache.flink.connector.kinesis.source.config.KinesisSourceConf
  */
 @Internal
 public class FanOutKinesisShardSplitReader extends KinesisShardSplitReaderBase {
+
     private final AsyncStreamProxy asyncStreamProxy;
     private final String consumerArn;
     private final Duration subscriptionTimeout;
