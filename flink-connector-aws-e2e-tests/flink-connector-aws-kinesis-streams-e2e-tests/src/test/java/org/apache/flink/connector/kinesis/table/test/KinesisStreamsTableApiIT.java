@@ -31,6 +31,7 @@ import org.apache.flink.test.util.SQLJobSubmission;
 
 import com.fasterxml.jackson.annotation.JsonProperty;
 import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.SerializationFeature;
 import com.fasterxml.jackson.datatype.jdk8.Jdk8Module;
@@ -66,11 +67,15 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.TimeUnit;
 import java.util.function.Function;
+import java.util.stream.Collectors;
 
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static org.assertj.core.api.Assertions.assertThat;
@@ -163,9 +168,30 @@ public class KinesisStreamsTableApiIT {
 
         executeSqlStatements(readSqlFile("filter-large-orders.sql"));
 
-        // result order is not guaranteed
-        List<Order> result = readAllOrdersFromKinesis();
-        assertThat(result).contains(expected.toArray(new Order[0]));
+        // result order is not guaranteed, and the source is at-least-once so duplicates may occur
+        List<JsonNode> result = readAllOrdersFromKinesis();
+        assertThat(result)
+                .extracting(row -> new Order(row.get("code").asText(), row.get("quantity").asInt()))
+                .containsOnlyElementsOf(expected);
+        Map<String, Record> inputRecords =
+                readMessagesFromStream(Function.identity(), ORDERS_STREAM).stream()
+                        .collect(
+                                Collectors.toMap(
+                                        record ->
+                                                fromJson(record.data().asUtf8String(), Order.class)
+                                                        .code,
+                                        Function.identity()));
+
+        for (JsonNode row : result) {
+            Record inputRecord = inputRecords.get(row.get("code").asText());
+            assertThat(row.get("shard_id").asText()).isEqualTo(DEFAULT_FIRST_SHARD_NAME);
+            assertThat(row.get("sequence_number").asText()).isEqualTo(inputRecord.sequenceNumber());
+            assertThat(Instant.parse(row.get("arrival_time").asText()))
+                    .isEqualTo(
+                            inputRecord
+                                    .approximateArrivalTimestamp()
+                                    .truncatedTo(ChronoUnit.MILLIS));
+        }
     }
 
     private void prepareStream(String streamName) throws Exception {
@@ -199,14 +225,14 @@ public class KinesisStreamsTableApiIT {
         }
     }
 
-    private List<Order> readAllOrdersFromKinesis() throws Exception {
+    private List<JsonNode> readAllOrdersFromKinesis() throws Exception {
         Deadline deadline = Deadline.fromNow(Duration.ofSeconds(10));
-        List<Order> orders;
+        List<JsonNode> orders;
         do {
             Thread.sleep(1000);
             orders =
                     readMessagesFromStream(
-                            recordBytes -> fromJson(new String(recordBytes), Order.class),
+                            record -> fromJson(record.data().asUtf8String(), JsonNode.class),
                             LARGE_ORDERS_STREAM);
 
         } while (deadline.hasTimeLeft() && orders.size() < 3);
@@ -233,7 +259,7 @@ public class KinesisStreamsTableApiIT {
         }
     }
 
-    private <T> List<T> readMessagesFromStream(Function<byte[], T> deserialiser, String streamName)
+    private <T> List<T> readMessagesFromStream(Function<Record, T> deserialiser, String streamName)
             throws Exception {
 
         String shardIterator =
@@ -252,7 +278,7 @@ public class KinesisStreamsTableApiIT {
                                 GetRecordsRequest.builder().shardIterator(shardIterator).build())
                         .records();
         List<T> messages = new ArrayList<>();
-        records.forEach(record -> messages.add(deserialiser.apply(record.data().asByteArray())));
+        records.forEach(record -> messages.add(deserialiser.apply(record)));
         return messages;
     }
 

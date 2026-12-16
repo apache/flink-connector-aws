@@ -51,10 +51,10 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Properties;
-import java.util.stream.IntStream;
 import java.util.stream.Stream;
 
 import static org.apache.flink.connector.kinesis.source.util.TestUtil.STREAM_ARN;
+import static org.apache.flink.connector.kinesis.table.RowMetadata.SequenceNumber;
 import static org.apache.flink.connector.kinesis.table.RowMetadata.ShardId;
 import static org.apache.flink.connector.kinesis.table.RowMetadata.Timestamp;
 import static org.apache.flink.table.factories.utils.FactoryMocks.createTableSource;
@@ -91,7 +91,7 @@ public class KinesisDynamicTableSourceFactoryTest {
         ScanTableSource.ScanRuntimeProvider functionProvider =
                 actualSource.getScanRuntimeProvider(ScanRuntimeProviderContext.INSTANCE);
 
-        assertKinesisStreamsSource(functionProvider);
+        assertKinesisStreamsSource(functionProvider, sourceSchema.toPhysicalRowDataType());
     }
 
     @Test
@@ -99,8 +99,12 @@ public class KinesisDynamicTableSourceFactoryTest {
         ResolvedSchema sourceSchema = defaultSourceSchema();
         Map<String, String> sourceOptions = defaultTableOptions().build();
 
-        RowMetadata[] requestedMetadata = new RowMetadata[] {ShardId, Timestamp};
-        List<String> metadataKeys = Arrays.asList(ShardId.getFieldName(), Timestamp.getFieldName());
+        RowMetadata[] requestedMetadata = new RowMetadata[] {ShardId, Timestamp, SequenceNumber};
+        List<String> metadataKeys =
+                Arrays.asList(
+                        ShardId.getFieldName(),
+                        Timestamp.getFieldName(),
+                        SequenceNumber.getFieldName());
         DataType producedDataType = getProducedType(sourceSchema, requestedMetadata);
 
         // Construct actual DynamicTableSource using FactoryUtil
@@ -123,6 +127,10 @@ public class KinesisDynamicTableSourceFactoryTest {
 
         // verify that the copy of the constructed DynamicTableSource is as expected
         assertThat(actualSource.copy()).isEqualTo(expectedSource);
+
+        assertKinesisStreamsSource(
+                actualSource.getScanRuntimeProvider(ScanRuntimeProviderContext.INSTANCE),
+                producedDataType);
     }
 
     private ResolvedSchema defaultSourceSchema() {
@@ -192,7 +200,7 @@ public class KinesisDynamicTableSourceFactoryTest {
     }
 
     private KinesisStreamsSource<?> assertKinesisStreamsSource(
-            ScanTableSource.ScanRuntimeProvider provider) {
+            ScanTableSource.ScanRuntimeProvider provider, DataType producedDataType) {
         assertThat(provider).isInstanceOf(DataStreamScanProvider.class);
         final DataStreamScanProvider dataStreamScanProvider = (DataStreamScanProvider) provider;
         final Transformation<RowData> transformation =
@@ -202,6 +210,10 @@ public class KinesisDynamicTableSourceFactoryTest {
                                 StreamExecutionEnvironment.createLocalEnvironment())
                         .getTransformation();
         assertThat(transformation).isInstanceOf(SourceTransformation.class);
+        assertThat(transformation.getOutputType())
+                .isEqualTo(
+                        ScanRuntimeProviderContext.INSTANCE.createTypeInformation(
+                                producedDataType));
         SourceTransformation<RowData, KinesisShardSplit, KinesisStreamsSourceEnumeratorState>
                 sourceTransformation =
                         (SourceTransformation<
@@ -215,12 +227,9 @@ public class KinesisDynamicTableSourceFactoryTest {
 
     private DataType getProducedType(ResolvedSchema schema, RowMetadata... requestedMetadata) {
         Stream<DataTypes.Field> physicalFields =
-                IntStream.range(0, schema.getColumnCount())
-                        .mapToObj(
-                                i ->
-                                        DataTypes.FIELD(
-                                                schema.getColumnNames().get(i),
-                                                schema.getColumnDataTypes().get(i)));
+                schema.getColumns().stream()
+                        .filter(Column::isPhysical)
+                        .map(column -> DataTypes.FIELD(column.getName(), column.getDataType()));
         Stream<DataTypes.Field> metadataFields =
                 Arrays.stream(requestedMetadata)
                         .map(m -> DataTypes.FIELD(m.name(), m.getDataType()));
