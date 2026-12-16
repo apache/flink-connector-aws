@@ -21,8 +21,10 @@ package org.apache.flink.connector.kinesis.table;
 import org.apache.flink.annotation.Internal;
 import org.apache.flink.api.common.eventtime.WatermarkStrategy;
 import org.apache.flink.api.common.serialization.DeserializationSchema;
+import org.apache.flink.api.common.typeinfo.TypeInformation;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.connector.kinesis.source.KinesisStreamsSource;
+import org.apache.flink.connector.kinesis.source.serialization.KinesisDeserializationSchema;
 import org.apache.flink.streaming.api.datastream.DataStream;
 import org.apache.flink.streaming.api.environment.StreamExecutionEnvironment;
 import org.apache.flink.table.connector.ChangelogMode;
@@ -124,6 +126,11 @@ public class KinesisDynamicSource implements ScanTableSource, SupportsReadingMet
     public ScanRuntimeProvider getScanRuntimeProvider(ScanContext scanContext) {
         DeserializationSchema<RowData> deserializationSchema =
                 decodingFormat.createRuntimeDecoder(scanContext, physicalDataType);
+        TypeInformation<RowData> producedTypeInfo =
+                scanContext.createTypeInformation(producedDataType);
+        KinesisDeserializationSchema<RowData> kinesisDeserializationSchema =
+                new KinesisRowDataDeserializationSchema(
+                        deserializationSchema, producedTypeInfo, requestedMetadataFields);
 
         return new DataStreamScanProvider() {
             @Override
@@ -134,11 +141,14 @@ public class KinesisDynamicSource implements ScanTableSource, SupportsReadingMet
                         KinesisStreamsSource.<RowData>builder()
                                 .setStreamArn(streamArn)
                                 .setSourceConfig(sourceConfig)
-                                .setDeserializationSchema(deserializationSchema)
+                                .setDeserializationSchema(kinesisDeserializationSchema)
                                 .build();
 
                 return execEnv.fromSource(
-                        kdsSource, WatermarkStrategy.noWatermarks(), "Kinesis source");
+                        kdsSource,
+                        WatermarkStrategy.noWatermarks(),
+                        "Kinesis source",
+                        producedTypeInfo);
             }
 
             @Override

@@ -18,8 +18,11 @@
 
 CREATE TABLE orders
 (
-    `code`     STRING,
-    `quantity` BIGINT
+    `code`            STRING,
+    `arrival_time`    TIMESTAMP_LTZ(3) METADATA FROM 'timestamp' VIRTUAL,
+    `quantity`        BIGINT,
+    `sequence_number` VARCHAR(128) NOT NULL METADATA FROM 'sequence-number' VIRTUAL,
+    `shard_id`        VARCHAR(128) NOT NULL METADATA FROM 'shard-id' VIRTUAL
 ) WITH (
       'connector' = 'kinesis',
       'stream.arn' = 'arn:aws:kinesis:ap-southeast-1:000000000000:stream/orders',
@@ -36,8 +39,11 @@ CREATE TABLE orders
 
 CREATE TABLE large_orders
 (
-    `code`     STRING,
-    `quantity` BIGINT
+    `code`            STRING,
+    `quantity`        BIGINT,
+    `shard_id`        STRING,
+    `sequence_number` STRING,
+    `arrival_time`    TIMESTAMP_LTZ(3)
 ) WITH (
       'connector' = 'kinesis',
       'stream.arn' = 'arn:aws:kinesis:ap-southeast-1:000000000000:stream/large_orders',
@@ -49,10 +55,11 @@ CREATE TABLE large_orders
       'aws.trust.all.certificates' = 'true',
       'aws.http.protocol.version' = 'HTTP1_1',
       'sink.batch.max-size' = '1',
-      'format' = 'json'
+      'format' = 'json',
+      'json.timestamp-format.standard' = 'ISO-8601'
       );
 
 INSERT INTO large_orders
-SELECT *
+SELECT code, quantity, shard_id, sequence_number, arrival_time
 FROM orders
 WHERE quantity > 10;

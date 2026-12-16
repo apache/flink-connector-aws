@@ -128,12 +128,7 @@ WITH (
 Available Metadata
 ------------------
 
-{{< hint warning >}}
-The `kinesis` table Source has a known bug that means `VIRTUAL` columns are not supported.
-Please use `kinesis-legacy` until [the fix](https://issues.apache.org/jira/browse/FLINK-36671) is completed.
-{{< /hint >}}
-
-The following metadata can be exposed as read-only (`VIRTUAL`) columns in a table definition. This is only available in the `kinesis-legacy` connector only.
+The following metadata can be exposed as read-only (`VIRTUAL`) columns in a table definition using the `kinesis` or `kinesis-legacy` connector.
 
 <table class="table table-bordered">
     <thead>
@@ -171,16 +166,16 @@ CREATE TABLE KinesisTable (
   `category_id` BIGINT,
   `behavior` STRING,
   `ts` TIMESTAMP(3),
-  `arrival_time` TIMESTAMP(3) METADATA FROM 'timestamp' VIRTUAL,
+  `arrival_time` TIMESTAMP_LTZ(3) METADATA FROM 'timestamp' VIRTUAL,
   `shard_id` VARCHAR(128) NOT NULL METADATA FROM 'shard-id' VIRTUAL,
   `sequence_number` VARCHAR(128) NOT NULL METADATA FROM 'sequence-number' VIRTUAL
 )
 PARTITIONED BY (user_id, item_id)
 WITH (
-  'connector' = 'kinesis-legacy',
-  'stream' = 'user_behavior',
+  'connector' = 'kinesis',
+  'stream.arn' = 'arn:aws:kinesis:us-east-2:012345678901:stream/user_behavior',
   'aws.region' = 'us-east-2',
-  'scan.stream.initpos' = 'LATEST',
+  'source.init.position' = 'LATEST',
   'format' = 'csv'
 );
 ```

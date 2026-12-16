@@ -20,7 +20,11 @@ package org.apache.flink.connector.kinesis.table;
 
 import org.apache.flink.annotation.Internal;
 import org.apache.flink.table.api.DataTypes;
+import org.apache.flink.table.data.StringData;
+import org.apache.flink.table.data.TimestampData;
 import org.apache.flink.table.types.DataType;
+
+import software.amazon.awssdk.services.kinesis.model.Record;
 
 import java.util.Arrays;
 import java.util.Objects;
@@ -28,9 +32,25 @@ import java.util.Objects;
 /** Internal type for enumerating available metadata. */
 @Internal
 public enum RowMetadata {
-    Timestamp("timestamp", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3).notNull()),
-    SequenceNumber("sequence-number", DataTypes.VARCHAR(128).notNull()),
-    ShardId("shard-id", DataTypes.VARCHAR(128).notNull());
+    Timestamp("timestamp", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3).notNull()) {
+        @Override
+        Object extractValue(Record record, String shardId) {
+            return TimestampData.fromEpochMillis(
+                    record.approximateArrivalTimestamp().toEpochMilli());
+        }
+    },
+    SequenceNumber("sequence-number", DataTypes.VARCHAR(128).notNull()) {
+        @Override
+        Object extractValue(Record record, String shardId) {
+            return StringData.fromString(record.sequenceNumber());
+        }
+    },
+    ShardId("shard-id", DataTypes.VARCHAR(128).notNull()) {
+        @Override
+        Object extractValue(Record record, String shardId) {
+            return StringData.fromString(shardId);
+        }
+    };
 
     private final String fieldName;
     private final DataType dataType;
@@ -47,6 +67,8 @@ public enum RowMetadata {
     public DataType getDataType() {
         return this.dataType;
     }
+
+    abstract Object extractValue(Record record, String shardId);
 
     public static RowMetadata of(String fieldName) {
         return Arrays.stream(RowMetadata.values())
