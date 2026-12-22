@@ -62,4 +62,7 @@ stream.sinkTo(new RedshiftSink(rowType, config)).uid("redshift-events");
 Checkpointing must be enabled in streaming mode; data is committed when a checkpoint completes. In batch
 mode the data is committed at the end of the input.
 
+IAM authentication (`jdbc:redshift:iam://...`) needs additional jars on the classpath, see
+[Authentication]({{< ref "docs/connectors/table/redshift" >}}#authentication).
+
 {{< top >}}

@@ -85,6 +85,20 @@ Values Redshift cannot store exactly (NaN, a NUL character in a string, a REAL b
 value, ...) are handled by `sink.invalid-record.action`: `FAIL` (default), `SKIP`, or `DLQ` (written
 as JSON lines below `<staging-uri>/dlq/`).
 
+Authentication
+--------------
+
+- **Amazon S3**: the staged files are written with the credentials configured by the `aws.*` options, as
+  for the other AWS connectors. `COPY` reads them with the IAM role given by `iam-role`.
+- **Amazon Redshift**: the commit transaction uses the bundled Redshift JDBC driver, either with
+  `username` / `password` or with IAM authentication (`jdbc:redshift:iam://...`).
+
+IAM authentication of the Redshift JDBC driver needs the AWS SDK for Java 1.x, which the driver declares
+as optional dependencies. They are not part of the connector jars. To use a `jdbc:redshift:iam://` URL, add
+`com.amazonaws:aws-java-sdk-core`, `aws-java-sdk-redshift`, `aws-java-sdk-redshiftserverless` and
+`aws-java-sdk-sts` with their dependencies to the classpath (for the SQL jar: to Flink's `lib/` directory).
+Without them the connection fails with `ClassNotFoundException: com.amazonaws.auth.AWSCredentials`.
+
 Connector Options
 -----------------
 
