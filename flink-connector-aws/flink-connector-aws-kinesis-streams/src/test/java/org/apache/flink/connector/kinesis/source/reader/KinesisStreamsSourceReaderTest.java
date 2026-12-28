@@ -18,7 +18,10 @@
 
 package org.apache.flink.connector.kinesis.source.reader;
 
+import org.apache.flink.api.common.eventtime.Watermark;
+import org.apache.flink.api.connector.source.ReaderOutput;
 import org.apache.flink.api.connector.source.SourceEvent;
+import org.apache.flink.api.connector.source.SourceOutput;
 import org.apache.flink.configuration.Configuration;
 import org.apache.flink.connector.base.source.reader.fetcher.SingleThreadFetcherManager;
 import org.apache.flink.connector.kinesis.source.event.SplitsFinishedEvent;
@@ -29,6 +32,7 @@ import org.apache.flink.connector.kinesis.source.reader.polling.PollingKinesisSh
 import org.apache.flink.connector.kinesis.source.split.KinesisShardSplit;
 import org.apache.flink.connector.kinesis.source.split.KinesisShardSplitState;
 import org.apache.flink.connector.kinesis.source.util.KinesisContextProvider;
+import org.apache.flink.connector.kinesis.source.util.KinesisStreamProxyProvider.TestKinesisStreamProxy;
 import org.apache.flink.connector.kinesis.source.util.TestUtil;
 import org.apache.flink.connector.testutils.source.reader.TestingReaderContext;
 import org.apache.flink.metrics.testutils.MetricListener;
@@ -43,6 +47,9 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -266,5 +273,151 @@ class KinesisStreamsSourceReaderTest {
                 .hasSize(1)
                 .first()
                 .isEqualTo("split-2");
+    }
+
+    @Test
+    void testReaderGoesIdleWhenItsLastSplitFinishes() throws Exception {
+        TestKinesisStreamProxy streamProxy = getTestStreamProxy();
+        streamProxy.setShouldCompleteNextShard(true);
+        KinesisStreamsSourceReader<TestData> reader = createReader(streamProxy);
+        KinesisShardSplit split = getTestSplit();
+        RecordingReaderOutput output = new RecordingReaderOutput();
+
+        reader.addSplits(Collections.singletonList(split));
+        pollUntil(reader, output, () -> output.events.contains("readerIdle"));
+
+        // the split's output goes idle before it is released, and the reader goes idle after
+        assertThat(output.events)
+                .containsSubsequence(
+                        "splitIdle:" + split.splitId(),
+                        "release:" + split.splitId(),
+                        "readerIdle");
+        reader.close();
+    }
+
+    @Test
+    void testReaderWithAnActiveSplitDoesNotGoIdle() throws Exception {
+        TestKinesisStreamProxy streamProxy = getTestStreamProxy();
+        KinesisStreamsSourceReader<TestData> reader = createReader(streamProxy);
+        RecordingReaderOutput output = new RecordingReaderOutput();
+
+        reader.addSplits(Collections.singletonList(getTestSplit()));
+        for (int i = 0; i < 10; i++) {
+            reader.pollNext(output);
+            try {
+                reader.isAvailable().get(100, TimeUnit.MILLISECONDS);
+            } catch (TimeoutException e) {
+                // nothing available yet
+            }
+        }
+
+        assertThat(output.events).doesNotContain("readerIdle");
+        reader.close();
+    }
+
+    @Test
+    void testReaderThatNeverFinishedASplitDoesNotGoIdle() throws Exception {
+        KinesisStreamsSourceReader<TestData> reader = createReader(getTestStreamProxy());
+        RecordingReaderOutput output = new RecordingReaderOutput();
+
+        reader.pollNext(output);
+
+        assertThat(output.events).doesNotContain("readerIdle");
+        reader.close();
+    }
+
+    @Test
+    void testIdleBeforeReleaseReaderOutputMarksTheSplitIdleBeforeReleasingIt() {
+        RecordingReaderOutput output = new RecordingReaderOutput();
+
+        new KinesisStreamsSourceReader.IdleBeforeReleaseReaderOutput<>(output)
+                .releaseOutputForSplit("split-1");
+
+        assertThat(output.events).containsExactly("splitIdle:split-1", "release:split-1");
+    }
+
+    private KinesisStreamsSourceReader<TestData> createReader(StreamProxy streamProxy) {
+        Map<String, KinesisShardMetrics> metrics = new ConcurrentHashMap<>();
+        return new KinesisStreamsSourceReader<>(
+                new SingleThreadFetcherManager<>(
+                        () -> new PollingKinesisShardSplitReader(streamProxy, metrics, sourceConfig),
+                        new Configuration()),
+                new KinesisStreamsRecordEmitter<>(null),
+                new Configuration(),
+                KinesisContextProvider.KinesisTestingContext.getKinesisTestingContext(
+                        new MetricListener()),
+                metrics);
+    }
+
+    private static void pollUntil(
+            KinesisStreamsSourceReader<TestData> reader,
+            RecordingReaderOutput output,
+            Supplier<Boolean> condition)
+            throws Exception {
+        long deadline = System.currentTimeMillis() + 10_000L;
+        while (!condition.get()) {
+            assertThat(System.currentTimeMillis()).isLessThan(deadline);
+            reader.pollNext(output);
+            if (!condition.get()) {
+                try {
+                    reader.isAvailable().get(100, TimeUnit.MILLISECONDS);
+                } catch (TimeoutException e) {
+                    // nothing available yet; poll again until the deadline
+                }
+            }
+        }
+    }
+
+    /** Records the idle and release calls a reader makes on its output, in order. */
+    private static final class RecordingReaderOutput implements ReaderOutput<TestData> {
+        private final List<String> events = new CopyOnWriteArrayList<>();
+
+        @Override
+        public void collect(TestData record) {}
+
+        @Override
+        public void collect(TestData record, long timestamp) {}
+
+        @Override
+        public void emitWatermark(Watermark watermark) {}
+
+        @Override
+        public void markIdle() {
+            events.add("readerIdle");
+        }
+
+        @Override
+        public void markActive() {
+            events.add("readerActive");
+        }
+
+        @Override
+        public SourceOutput<TestData> createOutputForSplit(String splitId) {
+            return new SourceOutput<TestData>() {
+                @Override
+                public void collect(TestData record) {}
+
+                @Override
+                public void collect(TestData record, long timestamp) {}
+
+                @Override
+                public void emitWatermark(Watermark watermark) {}
+
+                @Override
+                public void markIdle() {
+                    events.add("splitIdle:" + splitId);
+                }
+
+                @Override
+                public void markActive() {
+                    events.add("splitActive:" + splitId);
+                }
+            };
+        }
+
+        @Override
+        public void releaseOutputForSplit(String splitId) {
+            events.add("release:" + splitId);
+        }
     }
 }
